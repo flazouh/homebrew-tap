@@ -9,7 +9,9 @@ on:
   workflow_dispatch:
 
 permissions:
+  checks: read
   contents: read
+  pull-requests: read
 
 concurrency:
   group: update-ori-formula
@@ -19,7 +21,7 @@ jobs:
   update:
     name: Reconcile Ori formula
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
 
     steps:
       - name: Mint tap updater token
@@ -68,6 +70,7 @@ jobs:
         run: scripts/check
 
       - name: Open or update formula pull request
+        id: pr
         if: steps.update.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -93,7 +96,10 @@ jobs:
           fi
 
           if [ "$branch_current" = true ] && [ -n "$number" ]; then
-            echo "The existing update pull request already proposes Ori $VERSION."
+            echo "The existing update pull request #$number already proposes Ori $VERSION."
+            head_sha="$(git rev-parse "origin/$branch")"
+            echo "pr_number=$number" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -104,6 +110,9 @@ jobs:
             git add Formula/ori.rb
             git commit -m "ori $VERSION"
             git push --force origin "$branch"
+            head_sha="$(git rev-parse HEAD)"
+          else
+            head_sha="$(git rev-parse "origin/$branch")"
           fi
 
           tag="cli-${VERSION//+/-}"
@@ -130,4 +139,35 @@ jobs:
               --head "$branch" \
               --title "Update Ori to $VERSION" \
               --body-file "$body"
+            number="$(gh pr list \
+              --repo "$GITHUB_REPOSITORY" \
+              --head "$branch" \
+              --base main \
+              --state open \
+              --json number \
+              --jq '.[0].number // empty')"
           fi
+
+          [ -n "$number" ] || {
+            echo "Could not resolve pull request number for $branch." >&2
+            exit 1
+          }
+
+          echo "pr_number=$number" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Merge verified formula pull request
+        if: steps.update.outputs.changed == 'true' && steps.pr.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          READ_GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          scripts/merge-ori-update \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUMBER" \
+            --head-sha "$HEAD_SHA" \
+            --timeout 1800 \
+            --poll-interval 15

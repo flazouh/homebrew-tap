@@ -48,6 +48,9 @@ If the formula is stale, the workflow performs these steps:
 1. Update the version, immutable URLs, and four checksums in `Formula/ori.rb`.
 2. Run `scripts/check`.
 3. Open or update the `automation/update-ori` pull request.
+4. Wait for the required tap checks (`Check tap (macos-15)` and `Check tap (ubuntu-24.04)`) on that commit, verify the pull request identity and `Formula/ori.rb`-only diff against the published release, and squash-merge the pull request automatically.
+
+If any guard check fails (wrong branch or author, extra files, unexpected edits, or failing checks), the workflow fails loudly and leaves the pull request open for a human.
 
 The workflow requires these Actions secrets:
 

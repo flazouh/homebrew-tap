@@ -4,6 +4,7 @@
 require "yaml"
 
 load File.expand_path("update-ori", __dir__)
+load File.expand_path("merge-ori-update", __dir__)
 
 OLD_TAG = "cli-0.7.1-6fb9ea6"
 NEW_TAG = "cli-0.10.1-b41708f"
@@ -100,13 +101,159 @@ assert(workflow.include?("schedule:"), "workflow has no reconciliation schedule"
 assert(workflow.include?("workflow_dispatch:"), "workflow cannot run manually")
 assert(workflow.include?("cancel-in-progress: false"), "workflow can cancel an update")
 assert(workflow.include?("scripts/update-ori"), "workflow does not run the updater")
+assert(workflow.include?("scripts/merge-ori-update"), "workflow does not run the guarded merger")
+assert(workflow.include?("READ_GH_TOKEN: ${{ github.token }}"), "workflow does not pass read token to merger")
 assert(workflow.include?("ORI_HOMEBREW_GH_APP_CLIENT_ID"), "workflow uses the wrong App client")
 assert(workflow.include?("ORI_HOMEBREW_GH_APP_PRIVATE_KEY"), "workflow uses the wrong App key")
 assert(!workflow.include?("ORI_RELEASE_GH_APP"), "workflow can access the release publisher App")
 
+merger_source = (OriFormulaUpdater::REPOSITORY_ROOT / "scripts/merge-ori-update").read
+assert(merger_source.include?("--match-head-commit"), "merger does not pin merge to verified head SHA")
+
+HEAD_SHA = "a" * 40
+VALID_PR = {
+  "state" => "open",
+  "draft" => false,
+  "user" => { "login" => OriFormulaMerger::EXPECTED_PR_AUTHOR },
+  "base" => { "ref" => "main", "repo" => { "full_name" => "OpenRouterLabs/homebrew-tap" } },
+  "head" => {
+    "ref" => OriFormulaMerger::EXPECTED_HEAD_BRANCH,
+    "sha" => HEAD_SHA,
+    "repo" => { "full_name" => "OpenRouterLabs/homebrew-tap" },
+  },
+}.freeze
+
+def deep_dup(value)
+  JSON.parse(JSON.generate(value))
+end
+
+OriFormulaMerger.validate_pull_request!(VALID_PR, expected_sha: HEAD_SHA)
+
+assert_raises("not open") do
+  pr = deep_dup(VALID_PR)
+  pr["state"] = "closed"
+  OriFormulaMerger.validate_pull_request!(pr, expected_sha: HEAD_SHA)
+end
+
+assert_raises("draft") do
+  pr = deep_dup(VALID_PR)
+  pr["draft"] = true
+  OriFormulaMerger.validate_pull_request!(pr, expected_sha: HEAD_SHA)
+end
+
+assert_raises("head branch") do
+  pr = deep_dup(VALID_PR)
+  pr["head"]["ref"] = "feat/other"
+  OriFormulaMerger.validate_pull_request!(pr, expected_sha: HEAD_SHA)
+end
+
+assert_raises("same repository") do
+  pr = deep_dup(VALID_PR)
+  pr["head"]["repo"]["full_name"] = "someone/homebrew-tap"
+  OriFormulaMerger.validate_pull_request!(pr, expected_sha: HEAD_SHA)
+end
+
+assert_raises("author") do
+  pr = deep_dup(VALID_PR)
+  pr["user"]["login"] = "octocat"
+  OriFormulaMerger.validate_pull_request!(pr, expected_sha: HEAD_SHA)
+end
+
+assert_raises("head SHA") do
+  OriFormulaMerger.validate_pull_request!(VALID_PR, expected_sha: "b" * 40)
+end
+
+OriFormulaMerger.validate_changed_files!([{ "filename" => "Formula/ori.rb", "status" => "modified" }])
+
+assert_raises("modify only Formula/ori.rb") do
+  OriFormulaMerger.validate_changed_files!([
+    { "filename" => "Formula/ori.rb", "status" => "modified" },
+    { "filename" => "README.md", "status" => "modified" },
+  ])
+end
+
+assert_raises("modify only Formula/ori.rb") do
+  OriFormulaMerger.validate_changed_files!([{ "filename" => "scripts/check", "status" => "modified" }])
+end
+
+OriFormulaMerger.validate_formula_diff!(
+  base_formula: FORMULA,
+  head_formula: updated,
+  tag: NEW_TAG,
+  version: NEW_VERSION,
+  checksums: CHECKSUMS
+)
+
+assert_raises("outside the expected version") do
+  tampered = updated.sub("class Ori < Formula", "class Ori < Formula\n  # injected")
+  OriFormulaMerger.validate_formula_diff!(
+    base_formula: FORMULA,
+    head_formula: tampered,
+    tag: NEW_TAG,
+    version: NEW_VERSION,
+    checksums: CHECKSUMS
+  )
+end
+
+assert_raises("Unexpected formula URL") do
+  bad_url = updated.sub("https://github.com/OpenRouterLabs/ori-releases/releases/download/#{NEW_TAG}/ori-darwin-arm64", "https://evil.example/ori-darwin-arm64")
+  OriFormulaMerger.validate_formula_diff!(
+    base_formula: FORMULA,
+    head_formula: bad_url,
+    tag: NEW_TAG,
+    version: NEW_VERSION,
+    checksums: CHECKSUMS
+  )
+end
+
+assert_raises("Checksum mismatch") do
+  bad_sha = updated.sub(CHECKSUMS.fetch("ori-darwin-arm64"), "0" * 64)
+  OriFormulaMerger.validate_formula_diff!(
+    base_formula: FORMULA,
+    head_formula: bad_sha,
+    tag: NEW_TAG,
+    version: NEW_VERSION,
+    checksums: CHECKSUMS
+  )
+end
+
+passing_runs = [
+  { "id" => 10, "name" => "Check tap (macos-15)", "status" => "completed", "conclusion" => "success", "app" => { "slug" => "github-actions" } },
+  { "id" => 11, "name" => "Check tap (ubuntu-24.04)", "status" => "completed", "conclusion" => "success", "app" => { "slug" => "github-actions" } },
+]
+assert(OriFormulaMerger.evaluate_required_checks(passing_runs) == :passed, "passing required checks did not pass")
+
+rerun_passing = [
+  { "id" => 1, "name" => "Check tap (macos-15)", "status" => "completed", "conclusion" => "failure", "app" => { "slug" => "github-actions" } },
+  *passing_runs,
+]
+assert(OriFormulaMerger.evaluate_required_checks(rerun_passing) == :passed, "newer passing rerun was not preferred")
+
+pending_runs = [
+  { "id" => 10, "name" => "Check tap (macos-15)", "status" => "in_progress", "conclusion" => nil, "app" => { "slug" => "github-actions" } },
+]
+pending_result = OriFormulaMerger.evaluate_required_checks(pending_runs)
+assert(pending_result.is_a?(Array) && pending_result.first == :pending, "in-progress/missing checks should be pending")
+
+spoofed_runs = [
+  { "id" => 10, "name" => "Check tap (macos-15)", "status" => "completed", "conclusion" => "success", "app" => { "slug" => "other-app" } },
+  { "id" => 11, "name" => "Check tap (ubuntu-24.04)", "status" => "completed", "conclusion" => "success", "app" => { "slug" => "github-actions" } },
+]
+spoofed_result = OriFormulaMerger.evaluate_required_checks(spoofed_runs)
+assert(spoofed_result.is_a?(Array) && spoofed_result.first == :pending, "non-github-actions check run should be ignored")
+
+assert_raises('conclusion "failure"') do
+  failing_runs = [
+    { "id" => 10, "name" => "Check tap (macos-15)", "status" => "completed", "conclusion" => "failure", "app" => { "slug" => "github-actions" } },
+    { "id" => 11, "name" => "Check tap (ubuntu-24.04)", "status" => "completed", "conclusion" => "success", "app" => { "slug" => "github-actions" } },
+  ]
+  OriFormulaMerger.evaluate_required_checks(failing_runs)
+end
+
 canonical_tap_files = %w[
   README.md
   scripts/check
+  scripts/merge-ori-update
   .github/workflows/ci.yml
   .github/workflows/update-ori.yml
 ]

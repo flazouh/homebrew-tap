@@ -1,0 +1,297 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "base64"
+require "json"
+require "open3"
+require "optparse"
+
+load File.expand_path("update-ori", __dir__) unless defined?(OriFormulaUpdater)
+
+module OriFormulaMerger
+  EXPECTED_BASE_BRANCH = "main"
+  EXPECTED_HEAD_BRANCH = "automation/update-ori"
+  EXPECTED_PR_AUTHOR = "openrouter-homebrew-tap-updater[bot]"
+  EXPECTED_FORMULA_PATH = "Formula/ori.rb"
+  REQUIRED_CHECKS = [
+    "Check tap (macos-15)",
+    "Check tap (ubuntu-24.04)",
+  ].freeze
+  REQUIRED_CHECK_APP = "github-actions"
+  DEFAULT_TIMEOUT_SECONDS = 1800
+  DEFAULT_POLL_INTERVAL_SECONDS = 15
+
+  module_function
+
+  def gh_output!(args, token:)
+    env = token ? { "GH_TOKEN" => token } : {}
+    stdout, stderr, status = Open3.capture3(env, "gh", *args)
+    return stdout if status.success?
+
+    detail = stderr.strip
+    detail = "exit code #{status.exitstatus}" if detail.empty?
+    raise "gh #{args.join(" ")} failed: #{detail}"
+  end
+
+  def gh_json!(args, token:)
+    JSON.parse(gh_output!(args, token: token))
+  end
+
+  def validate_pull_request!(pr, expected_sha:)
+    raise "Pull request is not open (state=#{pr["state"].inspect})." unless pr["state"] == "open"
+    raise "Pull request is a draft." if pr["draft"]
+
+    base_ref = pr.dig("base", "ref")
+    raise "Pull request base branch is #{base_ref.inspect}, expected #{EXPECTED_BASE_BRANCH.inspect}." unless base_ref == EXPECTED_BASE_BRANCH
+
+    head_ref = pr.dig("head", "ref")
+    raise "Pull request head branch is #{head_ref.inspect}, expected #{EXPECTED_HEAD_BRANCH.inspect}." unless head_ref == EXPECTED_HEAD_BRANCH
+
+    base_repo = pr.dig("base", "repo", "full_name")
+    head_repo = pr.dig("head", "repo", "full_name")
+    raise "Pull request comes from #{head_repo.inspect}, expected same repository #{base_repo.inspect}." unless head_repo && head_repo == base_repo
+
+    author = pr.dig("user", "login")
+    raise "Pull request author is #{author.inspect}, expected #{EXPECTED_PR_AUTHOR.inspect}." unless author == EXPECTED_PR_AUTHOR
+
+    head_sha = pr.dig("head", "sha")
+    raise "Pull request head SHA #{head_sha.inspect} does not match expected #{expected_sha.inspect}." unless head_sha == expected_sha
+  end
+
+  def validate_changed_files!(files)
+    filenames = files.map { |file| file["filename"] }
+    unless filenames == [EXPECTED_FORMULA_PATH]
+      raise "Pull request must modify only #{EXPECTED_FORMULA_PATH}; changed files: #{filenames.join(", ")}."
+    end
+
+    status = files.first["status"]
+    raise "Expected #{EXPECTED_FORMULA_PATH} status to be modified, got #{status.inspect}." unless status == "modified"
+  end
+
+  def verify_formula_assets!(formula_contents, tag:, version:, checksums:)
+    OriFormulaUpdater.validate_release_identity!(tag: tag, version: version)
+
+    versions = []
+    urls = []
+    seen_assets = {}
+    awaiting_asset = nil
+
+    formula_contents.each_line do |line|
+      stripped = line.strip
+
+      if (match = stripped.match(/\Aversion "([^"]+)"\z/))
+        versions << match[1]
+        next
+      end
+
+      if (match = stripped.match(/\Aurl "([^"]+)"\z/))
+        url = match[1]
+        prefix = "#{OriFormulaUpdater::RELEASE_URL_PREFIX}/#{tag}/"
+        raise "Unexpected formula URL: #{url.inspect}." unless url.start_with?(prefix)
+
+        asset = url.delete_prefix(prefix)
+        raise "Unexpected release asset in URL: #{asset.inspect}." unless OriFormulaUpdater::ASSETS.include?(asset)
+        raise "Duplicate URL for #{asset}." if seen_assets.key?(asset)
+
+        urls << url
+        awaiting_asset = asset
+        next
+      end
+
+      if (match = stripped.match(/\Asha256 "([^"]+)"\z/))
+        raise "Unexpected sha256 line without preceding release URL." unless awaiting_asset
+
+        expected_sha = checksums.fetch(awaiting_asset)
+        unless match[1] == expected_sha
+          raise "Checksum mismatch for #{awaiting_asset}: got #{match[1].inspect}, expected #{expected_sha.inspect}."
+        end
+
+        seen_assets[awaiting_asset] = match[1]
+        awaiting_asset = nil
+        next
+      end
+
+      raise "Expected sha256 immediately after #{awaiting_asset} URL." if awaiting_asset
+    end
+
+    raise "Formula ended before sha256 for #{awaiting_asset}." if awaiting_asset
+    raise "Expected exactly one version #{version.inspect}, found #{versions.inspect}." unless versions == [version]
+    raise "Formula URL set does not match required assets." unless seen_assets.keys.sort == OriFormulaUpdater::ASSETS.sort
+  end
+
+  def validate_formula_diff!(base_formula:, head_formula:, tag:, version:, checksums:)
+    verify_formula_assets!(head_formula, tag: tag, version: version, checksums: checksums)
+
+    expected = OriFormulaUpdater.rewrite_formula(
+      base_formula,
+      tag: tag,
+      version: version,
+      checksums: checksums
+    )
+    raise "Formula/ori.rb contains changes outside the expected version, release URLs, and checksums." unless head_formula == expected
+  end
+
+  def evaluate_required_checks(check_runs)
+    latest_by_name = {}
+
+    check_runs.each do |run|
+      name = run["name"]
+      next unless REQUIRED_CHECKS.include?(name)
+      next unless run.dig("app", "slug") == REQUIRED_CHECK_APP
+
+      existing = latest_by_name[name]
+      if existing.nil? || run["id"].to_i > existing["id"].to_i
+        latest_by_name[name] = run
+      end
+    end
+
+    pending = []
+    REQUIRED_CHECKS.each do |name|
+      run = latest_by_name[name]
+      if run.nil? || run["status"] != "completed"
+        pending << "#{name} (#{run ? run["status"] : "missing"})"
+        next
+      end
+
+      conclusion = run["conclusion"]
+      unless conclusion == "success"
+        raise "Required check #{name.inspect} completed with conclusion #{conclusion.inspect}."
+      end
+    end
+
+    pending.empty? ? :passed : [:pending, pending]
+  end
+
+  def fetch_file_contents(repo:, path:, ref:, token:)
+    payload = gh_json!(
+      ["api", "repos/#{repo}/contents/#{path}?ref=#{ref}"],
+      token: token
+    )
+    Base64.decode64(payload.fetch("content"))
+  end
+
+  def fetch_pull_request_files(repo:, pr_number:, token:)
+    output = gh_output!(
+      ["api", "--paginate", "--slurp", "repos/#{repo}/pulls/#{pr_number}/files?per_page=100"],
+      token: token
+    )
+    JSON.parse(output).flatten(1)
+  end
+
+  def fetch_check_runs(repo:, sha:, token:)
+    output = gh_output!(
+      ["api", "--paginate", "--slurp", "repos/#{repo}/commits/#{sha}/check-runs?per_page=100"],
+      token: token
+    )
+    JSON.parse(output).flat_map { |page| page.fetch("check_runs", []) }
+  end
+
+  def latest_release(token:)
+    previous = ENV["GH_TOKEN"]
+    ENV["GH_TOKEN"] = token if token
+    OriFormulaUpdater.latest_release
+  ensure
+    if token
+      if previous.nil?
+        ENV.delete("GH_TOKEN")
+      else
+        ENV["GH_TOKEN"] = previous
+      end
+    end
+  end
+
+  def wait_for_required_checks!(repo:, sha:, token:, timeout_seconds:, poll_interval_seconds:)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_seconds
+
+    loop do
+      runs = fetch_check_runs(repo: repo, sha: sha, token: token)
+      result = evaluate_required_checks(runs)
+      if result == :passed
+        puts "Required checks passed on #{sha}: #{REQUIRED_CHECKS.join(", ")}."
+        return
+      end
+
+      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      if remaining <= 0
+        raise "Timed out after #{timeout_seconds}s waiting for required checks: #{result[1].join(", ")}."
+      end
+
+      puts "Waiting for required checks on #{sha}: #{result[1].join(", ")} (#{remaining.to_i}s remaining)."
+      sleep([poll_interval_seconds, remaining].min)
+    end
+  end
+
+  def run(repo:, pr_number:, head_sha:, timeout_seconds:, poll_interval_seconds:)
+    merge_token = ENV.fetch("GH_TOKEN")
+    read_token = ENV["READ_GH_TOKEN"] || merge_token
+
+    release = latest_release(token: read_token)
+
+    verify_pr = lambda do
+      pr = gh_json!(["api", "repos/#{repo}/pulls/#{pr_number}"], token: read_token)
+      validate_pull_request!(pr, expected_sha: head_sha)
+
+      files = fetch_pull_request_files(repo: repo, pr_number: pr_number, token: read_token)
+      validate_changed_files!(files)
+
+      base_formula = fetch_file_contents(repo: repo, path: EXPECTED_FORMULA_PATH, ref: EXPECTED_BASE_BRANCH, token: read_token)
+      head_formula = fetch_file_contents(repo: repo, path: EXPECTED_FORMULA_PATH, ref: head_sha, token: read_token)
+      validate_formula_diff!(
+        base_formula: base_formula,
+        head_formula: head_formula,
+        **release
+      )
+    end
+
+    verify_pr.call
+    wait_for_required_checks!(
+      repo: repo,
+      sha: head_sha,
+      token: read_token,
+      timeout_seconds: timeout_seconds,
+      poll_interval_seconds: poll_interval_seconds
+    )
+    verify_pr.call
+
+    gh_output!(
+      [
+        "pr",
+        "merge",
+        pr_number.to_s,
+        "--repo",
+        repo,
+        "--squash",
+        "--match-head-commit",
+        head_sha,
+      ],
+      token: merge_token
+    )
+    puts "Merged pull request ##{pr_number} (#{head_sha}) for Ori #{release.fetch(:version)}."
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  options = {
+    timeout_seconds: OriFormulaMerger::DEFAULT_TIMEOUT_SECONDS,
+    poll_interval_seconds: OriFormulaMerger::DEFAULT_POLL_INTERVAL_SECONDS,
+  }
+
+  OptionParser.new do |parser|
+    parser.on("--repo REPO", "Target repository (owner/name)") { |value| options[:repo] = value }
+    parser.on("--pr NUMBER", Integer, "Pull request number") { |value| options[:pr_number] = value }
+    parser.on("--head-sha SHA", "Expected PR head commit SHA") { |value| options[:head_sha] = value }
+    parser.on("--timeout SECONDS", Integer, "Maximum seconds to wait for checks") { |value| options[:timeout_seconds] = value }
+    parser.on("--poll-interval SECONDS", Integer, "Seconds between check-run polls") { |value| options[:poll_interval_seconds] = value }
+  end.parse!
+
+  begin
+    raise "Missing --repo." unless options[:repo] && !options[:repo].empty?
+    raise "Missing --pr." unless options[:pr_number]&.positive?
+    raise "Invalid --head-sha." unless options[:head_sha]&.match?(/\A[0-9a-f]{40}\z/)
+
+    OriFormulaMerger.run(**options)
+  rescue StandardError => error
+    warn "merge-ori-update: #{error.message}"
+    exit 1
+  end
+end
